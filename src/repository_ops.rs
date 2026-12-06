@@ -7,13 +7,10 @@ use log::info;
 use std::fs;
 use std::path::PathBuf;
 
-pub fn get_status_impl(repo_path: &str) -> Result<GitStatus, GitError> {
-    info!("get_status: repo_path={}", repo_path);
-    let start = std::time::Instant::now();
-
-    let repo =
-        Repository::open(repo_path).map_err(|e| GitError::from(e).with_operation("get_status"))?;
-
+/// The status options getStatus uses: untracked files listed one by one, and
+/// renames detected on both sides. Shared with commitOnlyFiles, which must
+/// see a rename exactly where getStatus shows one.
+pub(crate) fn status_options_with_renames() -> StatusOptions {
     let mut opts = StatusOptions::new();
     opts.include_untracked(true);
     opts.include_ignored(false);
@@ -29,6 +26,17 @@ pub fn get_status_impl(repo_path: &str) -> Result<GitStatus, GitError> {
     opts.renames_index_to_workdir(true);
     opts.rename_threshold(40);
 
+    opts
+}
+
+pub fn get_status_impl(repo_path: &str) -> Result<GitStatus, GitError> {
+    info!("get_status: repo_path={}", repo_path);
+    let start = std::time::Instant::now();
+
+    let repo =
+        Repository::open(repo_path).map_err(|e| GitError::from(e).with_operation("get_status"))?;
+
+    let mut opts = status_options_with_renames();
     let statuses = repo.statuses(Some(&mut opts))?;
 
     let mut modified_files = Vec::new();
