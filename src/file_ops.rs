@@ -160,8 +160,10 @@ enum StageAction {
 ///
 /// The classification is the same rule for one path or many: **the state on
 /// disk is what gets staged**. A path present on disk stages its content, a
-/// tracked path absent from disk stages as a deletion, and a path that is
-/// neither on disk nor tracked is `FileNotFound`. Before this, a missing path
+/// tracked path absent from disk stages as a deletion, a path in HEAD but
+/// absent from disk and index is a deletion already staged (by
+/// `stage_deletion_impl`, or the old side of `stage_rename_impl`) and needs
+/// nothing, and a path that is in none of the three is `FileNotFound`. Before this, a missing path
 /// of either kind reached `add_path` and came back as an opaque
 /// `GIT_OPERATION_FAILURE` reading "could not find ... to stat", so deleting a
 /// file and editing another could not be one commit.
@@ -181,6 +183,8 @@ fn plan_staging(
         .index()
         .map_err(|e| GitError::from(e).with_operation("read_index"))?;
 
+    let head_tree = repo.head().and_then(|h| h.peel_to_tree()).ok();
+
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let mut plan = Vec::with_capacity(file_paths.len());
 
@@ -198,6 +202,12 @@ fn plan_staging(
             plan.push(StageAction::Add(relative_path));
         } else if index.get_path(&relative_path, 0).is_some() {
             plan.push(StageAction::Remove(relative_path));
+        } else if head_tree
+            .as_ref()
+            .is_some_and(|tree| tree.get_path(&relative_path).is_ok())
+        {
+            // Already a staged deletion: stageDeletion, or the old side of a
+            // stageRename. The index is already what the commit needs.
         } else {
             return Err(GitError::FileNotFound {
                 path: file_path.to_string(),

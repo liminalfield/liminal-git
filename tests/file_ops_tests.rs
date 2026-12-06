@@ -1288,4 +1288,56 @@ mod file_ops_tests {
         let status = get_status_impl(test_repo.path_str()).unwrap();
         assert!(status.staged_files.is_empty(), "{:?}", status.staged_files);
     }
+
+    /// A rename staged earlier is committed later by naming both paths. The
+    /// old path is by then gone from disk and from the index, but HEAD has
+    /// it: it is a deletion already staged, not a missing file.
+    #[test]
+    fn test_commit_files_commits_a_rename_staged_earlier() {
+        let test_repo = TestRepo::new().unwrap();
+        test_repo
+            .add_and_commit("old.md", "the page\n", "add page")
+            .unwrap();
+        fs::rename(test_repo.path.join("old.md"), test_repo.path.join("new.md")).unwrap();
+        stage_rename_impl(test_repo.path_str(), "old.md", "new.md").unwrap();
+
+        commit_files_impl(
+            test_repo.path_str(),
+            &["old.md".to_string(), "new.md".to_string()],
+            "rename page",
+            "Test User",
+            "test@example.com",
+            None,
+        )
+        .expect("a staged rename commits by naming both paths");
+
+        assert!(get_status_impl(test_repo.path_str()).unwrap().is_clean);
+        let head = test_repo.repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(head.get_path(std::path::Path::new("old.md")).is_err());
+        assert!(head.get_path(std::path::Path::new("new.md")).is_ok());
+    }
+
+    /// A path that is on disk, in the index and in HEAD nowhere is still
+    /// FILE_NOT_FOUND, staged deletion or not.
+    #[test]
+    fn test_commit_files_still_refuses_a_path_that_never_existed() {
+        let test_repo = TestRepo::new().unwrap();
+        test_repo
+            .add_and_commit("page.md", "the page\n", "add page")
+            .unwrap();
+
+        let result = commit_files_impl(
+            test_repo.path_str(),
+            &["never.md".to_string()],
+            "commit",
+            "Test User",
+            "test@example.com",
+            None,
+        );
+
+        assert!(
+            matches!(result, Err(GitError::FileNotFound { .. })),
+            "expected FileNotFound, got {result:?}"
+        );
+    }
 }
