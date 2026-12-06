@@ -2,10 +2,7 @@ use crate::errors::GitError;
 use crate::types::{FileStatus, GitStatus, RenamedStatus};
 use crate::types::{GitConfig, RepositoryConfig, RepositoryHealth, RepositoryInfo};
 use crate::utils::normalize_git_path;
-use git2::{
-    Diff, DiffDelta, DiffFindOptions, DiffOptions, Repository, RepositoryInitOptions, Status,
-    StatusOptions,
-};
+use git2::{DiffDelta, Repository, RepositoryInitOptions, Status, StatusOptions};
 use log::info;
 use std::fs;
 use std::path::PathBuf;
@@ -21,6 +18,16 @@ pub fn get_status_impl(repo_path: &str) -> Result<GitStatus, GitError> {
     opts.include_untracked(true);
     opts.include_ignored(false);
     opts.recurse_untracked_dirs(true);
+    // libgit2 pairs a deleted path with an added one in a single entry when
+    // their contents are similar enough, so a rename is one entry here and is
+    // reported once, in renamed_files. Both sides are on: a move made on disk
+    // and not yet staged pairs the tracked deletion with the untracked file.
+    // Only deleted and added paths are compared, so a status with no deletions
+    // does no similarity work. 40% is the threshold this library has always
+    // used for renames; git's own default is 50%.
+    opts.renames_head_to_index(true);
+    opts.renames_index_to_workdir(true);
+    opts.rename_threshold(40);
 
     let statuses = repo.statuses(Some(&mut opts))?;
 
@@ -38,10 +45,32 @@ pub fn get_status_impl(repo_path: &str) -> Result<GitStatus, GitError> {
     };
 
     for entry in statuses.iter() {
-        let path = normalize_git_path(entry.path().unwrap_or("invalid_path"));
         let status_flags = entry.status();
+        let index_renamed = status_flags.contains(Status::INDEX_RENAMED);
+        let wt_renamed = status_flags.contains(Status::WT_RENAMED);
 
-        if status_flags.contains(Status::INDEX_RENAMED)
+        // For a renamed entry, entry.path() is the OLD path. Any other change
+        // on the entry happened to the file where it now is, so report it
+        // under the newest path: the working tree's, else the index's.
+        let path = entry
+            .index_to_workdir()
+            .or_else(|| entry.head_to_index())
+            .and_then(|delta| {
+                delta
+                    .new_file()
+                    .path()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .map(|p| normalize_git_path(&p))
+            .unwrap_or_else(|| normalize_git_path(entry.path().unwrap_or("invalid_path")));
+
+        // A renamed entry carries no NEW or DELETED flag for the pair it
+        // describes, so the rename alone accounts for both paths. A rename
+        // with edits also carries MODIFIED on the same side; that edit is part
+        // of the rename (the pair's similarity already allows for it) and is
+        // not reported again. Flags on the OTHER side are a separate change,
+        // such as an edit made after the rename was staged, and are reported.
+        if index_renamed
             && let Some(delta) = entry.head_to_index()
             && let Some((old_path, new_path)) = extract_paths(delta)
         {
@@ -50,10 +79,9 @@ pub fn get_status_impl(repo_path: &str) -> Result<GitStatus, GitError> {
                 new_path,
                 staged: true,
             });
-            continue;
         }
 
-        if status_flags.contains(Status::WT_RENAMED)
+        if wt_renamed
             && let Some(delta) = entry.index_to_workdir()
             && let Some((old_path, new_path)) = extract_paths(delta)
         {
@@ -62,10 +90,9 @@ pub fn get_status_impl(repo_path: &str) -> Result<GitStatus, GitError> {
                 new_path,
                 staged: false,
             });
-            continue;
         }
 
-        if status_flags.contains(Status::INDEX_MODIFIED) {
+        if status_flags.contains(Status::INDEX_MODIFIED) && !index_renamed {
             staged_files.push(FileStatus {
                 path: path.clone(),
                 status: "staged_modified".to_string(),
@@ -102,7 +129,7 @@ pub fn get_status_impl(repo_path: &str) -> Result<GitStatus, GitError> {
             });
         }
 
-        if status_flags.contains(Status::WT_MODIFIED) {
+        if status_flags.contains(Status::WT_MODIFIED) && !wt_renamed {
             modified_files.push(FileStatus {
                 path: path.clone(),
                 status: "modified".to_string(),
@@ -123,94 +150,6 @@ pub fn get_status_impl(repo_path: &str) -> Result<GitStatus, GitError> {
                 path: path.clone(),
                 status: "untracked".to_string(),
                 staged: false,
-            });
-        }
-    }
-
-    // Additional rename detection using diffs for staged and unstaged changes
-    let mut track_diff_renames = |diff: Diff, staged: bool| {
-        for delta in diff.deltas() {
-            if delta.status() == git2::Delta::Renamed
-                && let Some((old_path, new_path)) = extract_paths(delta)
-            {
-                renamed_files.push(RenamedStatus {
-                    old_path: old_path.clone(),
-                    new_path: new_path.clone(),
-                    staged,
-                });
-            }
-        }
-    };
-
-    let mut diff_opts = DiffOptions::new();
-    diff_opts.include_untracked(true);
-
-    if let Ok(head_tree) = repo.head().and_then(|h| h.peel_to_tree())
-        && let Ok(mut diff_index) =
-            repo.diff_tree_to_index(Some(&head_tree), None, Some(&mut diff_opts))
-    {
-        let mut find_opts = DiffFindOptions::new();
-        find_opts
-            .renames(true)
-            .rename_threshold(40)
-            .copy_threshold(40);
-        let _ = diff_index.find_similar(Some(&mut find_opts));
-        track_diff_renames(diff_index, true);
-    }
-
-    if let Ok(mut diff_wt) = repo.diff_index_to_workdir(None, Some(&mut diff_opts)) {
-        let mut find_opts = DiffFindOptions::new();
-        find_opts
-            .renames(true)
-            .rename_threshold(40)
-            .copy_threshold(40);
-        let _ = diff_wt.find_similar(Some(&mut find_opts));
-        track_diff_renames(diff_wt, false);
-    }
-
-    // Additional rename detection: HEAD to working directory (covers full moves)
-    if let Ok(head_tree) = repo.head().and_then(|h| h.peel_to_tree())
-        && let Ok(mut diff_full) =
-            repo.diff_tree_to_workdir_with_index(Some(&head_tree), Some(&mut diff_opts))
-    {
-        let mut find_opts = DiffFindOptions::new();
-        find_opts
-            .renames(true)
-            .rename_threshold(40)
-            .copy_threshold(40);
-        let _ = diff_full.find_similar(Some(&mut find_opts));
-
-        for delta in diff_full.deltas() {
-            if delta.status() == git2::Delta::Renamed
-                && let Some((old_path, new_path)) = extract_paths(delta)
-            {
-                // Check if this rename isn't already recorded
-                let already_exists = renamed_files
-                    .iter()
-                    .any(|r| r.old_path == old_path && r.new_path == new_path);
-                if !already_exists {
-                    renamed_files.push(RenamedStatus {
-                        old_path: old_path.clone(),
-                        new_path: new_path.clone(),
-                        staged: false, // This is an unstaged rename
-                    });
-                }
-            }
-        }
-    }
-
-    // Remove renamed paths from deleted/untracked sets and surface new path as modified
-    for rename in &renamed_files {
-        deleted_files.retain(|entry| entry.path != rename.old_path);
-        untracked_files.retain(|entry| entry.path != rename.new_path);
-        if !modified_files
-            .iter()
-            .any(|entry| entry.path == rename.new_path)
-        {
-            modified_files.push(FileStatus {
-                path: rename.new_path.clone(),
-                status: "renamed".to_string(),
-                staged: rename.staged,
             });
         }
     }

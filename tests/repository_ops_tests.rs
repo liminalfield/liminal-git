@@ -561,4 +561,170 @@ mod repository_ops_tests {
         assert!(repo_info.has_uncommitted_changes);
         assert!(!get_status_impl(&path).unwrap().is_clean);
     }
+
+    // ---- Renames: each one reported once, in renamedFiles only ----
+
+    /// Twenty distinct lines: enough that a one-line edit stays far above the
+    /// rename threshold and a full rewrite falls far below it.
+    fn page(tag: &str) -> String {
+        (0..20)
+            .map(|i| format!("{} line {} of a page long enough to compare\n", tag, i))
+            .collect()
+    }
+
+    /// Every path the status mentions outside renamedFiles.
+    fn paths_outside_renames(status: &GitStatus) -> Vec<String> {
+        [
+            &status.modified_files,
+            &status.deleted_files,
+            &status.added_files,
+            &status.untracked_files,
+            &status.staged_files,
+        ]
+        .iter()
+        .flat_map(|list| list.iter().map(|f| f.path.clone()))
+        .collect()
+    }
+
+    fn committed_page(name: &str) -> TestRepo {
+        let test_repo = TestRepo::new().unwrap();
+        test_repo
+            .add_and_commit(name, &page("original"), "add page")
+            .unwrap();
+        test_repo
+    }
+
+    #[test]
+    fn test_status_staged_rename_is_reported_once() {
+        let test_repo = committed_page("old.md");
+        fs::rename(test_repo.path.join("old.md"), test_repo.path.join("new.md")).unwrap();
+        stage_rename_impl(test_repo.path_str(), "old.md", "new.md").unwrap();
+
+        let status = get_status_impl(test_repo.path_str()).unwrap();
+
+        assert_eq!(status.renamed_files.len(), 1, "{:?}", status.renamed_files);
+        let rename = &status.renamed_files[0];
+        assert_eq!(rename.old_path, "old.md");
+        assert_eq!(rename.new_path, "new.md");
+        assert!(rename.staged);
+        assert!(
+            paths_outside_renames(&status).is_empty(),
+            "a rename must not also appear elsewhere: {:?}",
+            status
+        );
+        assert!(!status.is_clean);
+    }
+
+    #[test]
+    fn test_status_unstaged_rename_is_reported_once() {
+        let test_repo = committed_page("old.md");
+        fs::rename(test_repo.path.join("old.md"), test_repo.path.join("new.md")).unwrap();
+
+        let status = get_status_impl(test_repo.path_str()).unwrap();
+
+        assert_eq!(status.renamed_files.len(), 1, "{:?}", status.renamed_files);
+        let rename = &status.renamed_files[0];
+        assert_eq!(rename.old_path, "old.md");
+        assert_eq!(rename.new_path, "new.md");
+        assert!(!rename.staged);
+        assert!(paths_outside_renames(&status).is_empty(), "{:?}", status);
+    }
+
+    #[test]
+    fn test_status_rename_with_small_edit_is_reported_once() {
+        let test_repo = committed_page("old.md");
+        fs::remove_file(test_repo.path.join("old.md")).unwrap();
+        let edited = page("original").replacen("line 3", "line three", 1);
+        test_repo.add_file("new.md", &edited).unwrap();
+        stage_rename_impl(test_repo.path_str(), "old.md", "new.md").unwrap();
+
+        let status = get_status_impl(test_repo.path_str()).unwrap();
+
+        assert_eq!(status.renamed_files.len(), 1, "{:?}", status.renamed_files);
+        assert_eq!(status.renamed_files[0].old_path, "old.md");
+        assert_eq!(status.renamed_files[0].new_path, "new.md");
+        assert!(paths_outside_renames(&status).is_empty(), "{:?}", status);
+    }
+
+    #[test]
+    fn test_status_rename_then_unstaged_edit_reports_the_edit_too() {
+        let test_repo = committed_page("old.md");
+        fs::rename(test_repo.path.join("old.md"), test_repo.path.join("new.md")).unwrap();
+        stage_rename_impl(test_repo.path_str(), "old.md", "new.md").unwrap();
+        // An edit made after the rename was staged is a separate, real change.
+        test_repo
+            .add_file(
+                "new.md",
+                &page("original").replacen("line 3", "line three", 1),
+            )
+            .unwrap();
+
+        let status = get_status_impl(test_repo.path_str()).unwrap();
+
+        assert_eq!(status.renamed_files.len(), 1, "{:?}", status.renamed_files);
+        assert!(status.renamed_files[0].staged);
+        assert_eq!(
+            status.modified_files.len(),
+            1,
+            "{:?}",
+            status.modified_files
+        );
+        assert_eq!(status.modified_files[0].path, "new.md");
+        assert_eq!(status.modified_files[0].status, "modified");
+        assert!(!status.modified_files[0].staged);
+        assert!(status.deleted_files.is_empty());
+        assert!(status.added_files.is_empty());
+        assert!(status.untracked_files.is_empty());
+    }
+
+    #[test]
+    fn test_status_rename_with_rewrite_is_a_delete_and_an_add() {
+        let test_repo = committed_page("old.md");
+        fs::remove_file(test_repo.path.join("old.md")).unwrap();
+        test_repo.add_file("new.md", &page("rewritten")).unwrap();
+        stage_rename_impl(test_repo.path_str(), "old.md", "new.md").unwrap();
+
+        let status = get_status_impl(test_repo.path_str()).unwrap();
+
+        assert!(
+            status.renamed_files.is_empty(),
+            "{:?}",
+            status.renamed_files
+        );
+        let deleted: Vec<&str> = status
+            .deleted_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        let added: Vec<&str> = status.added_files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(deleted, vec!["old.md"]);
+        assert_eq!(added, vec!["new.md"]);
+    }
+
+    #[test]
+    fn test_status_plain_delete_and_add_are_unchanged() {
+        let test_repo = committed_page("gone.md");
+        fs::remove_file(test_repo.path.join("gone.md")).unwrap();
+        test_repo.add_file("fresh.md", &page("unrelated")).unwrap();
+        test_repo
+            .add_file("staged.md", "a staged addition\n")
+            .unwrap();
+        test_repo.stage_file("staged.md").unwrap();
+
+        let status = get_status_impl(test_repo.path_str()).unwrap();
+
+        assert!(
+            status.renamed_files.is_empty(),
+            "{:?}",
+            status.renamed_files
+        );
+        assert_eq!(status.deleted_files.len(), 1);
+        assert_eq!(status.deleted_files[0].path, "gone.md");
+        assert!(!status.deleted_files[0].staged);
+        assert_eq!(status.untracked_files.len(), 1);
+        assert_eq!(status.untracked_files[0].path, "fresh.md");
+        assert_eq!(status.added_files.len(), 1);
+        assert_eq!(status.added_files[0].path, "staged.md");
+        assert!(status.modified_files.is_empty());
+    }
 }
