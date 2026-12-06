@@ -517,7 +517,8 @@ pub fn commit_staged_changes_impl(
 ///
 /// # Safety Checks
 /// 1. Verifies repository is not bare (needs working tree)
-/// 2. Returns success if file is not staged (idempotent)
+/// 2. Returns success if file is not staged (idempotent): in neither the index
+///    nor HEAD, or already matching HEAD
 /// 3. Requires HEAD to exist (fails in empty repository)
 ///
 /// # Arguments
@@ -526,9 +527,13 @@ pub fn commit_staged_changes_impl(
 /// * `force` - Reserved for future use (unstaging is inherently safe)
 ///
 /// # Behavior
-/// - If file exists in HEAD: resets index entry to HEAD version
+/// - If file exists in HEAD: resets index entry to HEAD version, restoring it
+///   if a staged deletion or rename removed it from the index
 /// - If file not in HEAD (newly added): removes from index entirely
 /// - Working tree is never modified
+///
+/// Undoing a staged rename is therefore: move the file back on disk, then
+/// unstage both the old path and the new one.
 ///
 /// # Returns
 /// * `Ok(true)` - File successfully unstaged or was not staged
@@ -563,9 +568,16 @@ pub fn unstage_file_impl(repo_path: &str, file_path: &str) -> Result<bool, GitEr
         .index()
         .map_err(|e| GitError::from(e).with_operation("unstage_file"))?;
 
-    // Check if file is actually staged
-    if index.get_path(&relative_path, 0).is_none() {
-        // File not staged - nothing to do, return success
+    // A path absent from the index is not necessarily unstaged: a staged
+    // deletion (or the old side of a staged rename) is exactly a path HEAD has
+    // and the index lacks. So absence means "nothing to do" only when HEAD
+    // lacks the path too, or there is no HEAD to restore it from.
+    let in_index = index.get_path(&relative_path, 0).is_some();
+    let in_head = repo
+        .head()
+        .and_then(|h| h.peel_to_tree())
+        .is_ok_and(|tree| tree.get_path(&relative_path).is_ok());
+    if !in_index && !in_head {
         info!("unstage_file: file not staged, nothing to do");
         return Ok(true);
     }

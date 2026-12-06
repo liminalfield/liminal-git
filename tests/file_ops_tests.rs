@@ -1237,4 +1237,55 @@ mod file_ops_tests {
             "every caller that predates the option must be unaffected"
         );
     }
+
+    /// Undoing a staged rename: move the file back, unstage both paths.
+    /// The old path is absent from the index but present in HEAD, so
+    /// unstaging it must restore its entry; the new path is absent from HEAD,
+    /// so unstaging it must drop its entry and leave the file on disk alone.
+    #[test]
+    fn test_unstage_both_paths_undoes_a_staged_rename() {
+        let test_repo = TestRepo::new().unwrap();
+        test_repo
+            .add_and_commit("old.md", "the page\n", "add page")
+            .unwrap();
+        fs::rename(test_repo.path.join("old.md"), test_repo.path.join("new.md")).unwrap();
+        stage_rename_impl(test_repo.path_str(), "old.md", "new.md").unwrap();
+
+        // Unstaging the new path keeps the file on disk.
+        unstage_file_impl(test_repo.path_str(), "new.md").unwrap();
+        assert!(test_repo.path.join("new.md").exists());
+
+        fs::rename(test_repo.path.join("new.md"), test_repo.path.join("old.md")).unwrap();
+        unstage_file_impl(test_repo.path_str(), "old.md").unwrap();
+
+        let status = get_status_impl(test_repo.path_str()).unwrap();
+        assert!(
+            status.is_clean,
+            "undo must leave a clean tree: {:?}",
+            status
+        );
+    }
+
+    /// A staged deletion is a staged change: unstaging it restores the index
+    /// entry from HEAD, and the working tree is untouched.
+    #[test]
+    fn test_unstage_file_restores_a_staged_deletion() {
+        let test_repo = TestRepo::new().unwrap();
+        test_repo
+            .add_and_commit("doomed.md", "content\n", "add")
+            .unwrap();
+        stage_deletion_impl(test_repo.path_str(), "doomed.md").unwrap();
+
+        unstage_file_impl(test_repo.path_str(), "doomed.md").unwrap();
+
+        let index = test_repo.repo.index().unwrap();
+        assert!(
+            index
+                .get_path(std::path::Path::new("doomed.md"), 0)
+                .is_some(),
+            "the index entry must be back"
+        );
+        let status = get_status_impl(test_repo.path_str()).unwrap();
+        assert!(status.staged_files.is_empty(), "{:?}", status.staged_files);
+    }
 }
