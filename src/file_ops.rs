@@ -160,8 +160,10 @@ enum StageAction {
 ///
 /// The classification is the same rule for one path or many: **the state on
 /// disk is what gets staged**. A path present on disk stages its content, a
-/// tracked path absent from disk stages as a deletion, and a path that is
-/// neither on disk nor tracked is `FileNotFound`. Before this, a missing path
+/// tracked path absent from disk stages as a deletion, a path in HEAD but
+/// absent from disk and index is a deletion already staged (by
+/// `stage_deletion_impl`, or the old side of `stage_rename_impl`) and needs
+/// nothing, and a path that is in none of the three is `FileNotFound`. Before this, a missing path
 /// of either kind reached `add_path` and came back as an opaque
 /// `GIT_OPERATION_FAILURE` reading "could not find ... to stat", so deleting a
 /// file and editing another could not be one commit.
@@ -181,6 +183,8 @@ fn plan_staging(
         .index()
         .map_err(|e| GitError::from(e).with_operation("read_index"))?;
 
+    let head_tree = repo.head().and_then(|h| h.peel_to_tree()).ok();
+
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let mut plan = Vec::with_capacity(file_paths.len());
 
@@ -198,6 +202,12 @@ fn plan_staging(
             plan.push(StageAction::Add(relative_path));
         } else if index.get_path(&relative_path, 0).is_some() {
             plan.push(StageAction::Remove(relative_path));
+        } else if head_tree
+            .as_ref()
+            .is_some_and(|tree| tree.get_path(&relative_path).is_ok())
+        {
+            // Already a staged deletion: stageDeletion, or the old side of a
+            // stageRename. The index is already what the commit needs.
         } else {
             return Err(GitError::FileNotFound {
                 path: file_path.to_string(),
@@ -307,6 +317,194 @@ pub fn commit_files_impl(
     Ok(result)
 }
 
+/// Commit HEAD plus exactly the named paths, leaving everything else that is
+/// staged staged and uncommitted. `git commit --only <paths>`.
+///
+/// Each path is taken from its state on disk, by the same rule as
+/// `commit_files_impl`: present on disk is its content; absent from disk but
+/// in the index or HEAD is a deletion; in none of the three is
+/// `FileNotFound`.
+///
+/// A path that is one side of a rename, staged or made on disk, brings the
+/// other side with it, so committing one page never splits a rename into an
+/// orphaned deletion or addition. Renames are the ones `get_status_impl`
+/// reports, detected by the same options.
+///
+/// All or nothing. The commit tree is built from HEAD in memory and written
+/// to the object store only; the index file is not written until the commit
+/// exists, and a failure before that, `NothingToCommit` included, leaves the
+/// index and HEAD as they were. Afterwards the named paths' index entries
+/// match the new commit and every other entry is untouched.
+pub fn commit_only_files_impl(
+    repo_path: &str,
+    file_paths: &[String],
+    message: &str,
+    user_name: &str,
+    user_email: &str,
+    options: Option<&CommitOptions>,
+) -> Result<String, GitError> {
+    info!("commit_only_files: count={}", file_paths.len());
+    let start = std::time::Instant::now();
+
+    let committer = crate::utils::committer_pair(options)?;
+
+    let repo = Repository::open(repo_path)
+        .map_err(|e| GitError::from(e).with_operation("commit_only_files"))?;
+    let head_tree = repo.head().and_then(|h| h.peel_to_tree()).ok();
+    let mut index = repo
+        .index()
+        .map_err(|e| GitError::from(e).with_operation("read_index"))?;
+
+    // Every named path, normalised and de-duplicated, then widened by the
+    // other side of each rename it belongs to.
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    let mut named: Vec<(String, &String)> = Vec::with_capacity(file_paths.len());
+    for file_path in file_paths {
+        let relative = crate::utils::validate_and_normalize_path_git(repo_path, file_path)?;
+        let key = normalize_git_path(&relative.to_string_lossy());
+        if paths.insert(key.clone()) {
+            named.push((key, file_path));
+        }
+    }
+    let partners = rename_partners(&repo)?;
+    let mut frontier: Vec<String> = paths.iter().cloned().collect();
+    while let Some(path) = frontier.pop() {
+        for partner in partners.iter().filter_map(|(a, b)| {
+            if *a == path {
+                Some(b)
+            } else if *b == path {
+                Some(a)
+            } else {
+                None
+            }
+        }) {
+            if paths.insert(partner.clone()) {
+                frontier.push(partner.clone());
+            }
+        }
+    }
+
+    // Classify before touching anything. Only a named path can be
+    // FileNotFound: a rename partner is known to git by construction.
+    let in_head = |p: &Path| {
+        head_tree
+            .as_ref()
+            .is_some_and(|tree| tree.get_path(p).is_ok())
+    };
+    let mut plan = Vec::with_capacity(paths.len());
+    for key in &paths {
+        let relative = PathBuf::from(key);
+        if Path::new(repo_path)
+            .join(&relative)
+            .symlink_metadata()
+            .is_ok()
+        {
+            plan.push(StageAction::Add(relative));
+        } else if index.get_path(&relative, 0).is_some() || in_head(&relative) {
+            plan.push(StageAction::Remove(relative));
+        } else if let Some((_, original)) = named.iter().find(|(k, _)| k == key) {
+            return Err(GitError::FileNotFound {
+                path: original.to_string(),
+            });
+        }
+    }
+
+    // The commit tree: HEAD, plus the plan. Built in the in-memory index,
+    // which is reloaded from disk below, so nothing here reaches the index
+    // file.
+    match &head_tree {
+        Some(tree) => index
+            .read_tree(tree)
+            .map_err(|e| GitError::from(e).with_operation("read_tree"))?,
+        None => index
+            .clear()
+            .map_err(|e| GitError::from(e).with_operation("clear_index"))?,
+    }
+    for action in &plan {
+        match action {
+            StageAction::Add(path) => index
+                .add_path(path)
+                .map_err(|e| GitError::from(e).with_operation("add_path"))?,
+            StageAction::Remove(path) => index
+                .remove_path(path)
+                .map_err(|e| GitError::from(e).with_operation("remove_path"))?,
+        }
+    }
+    let tree_id = index
+        .write_tree()
+        .map_err(|e| GitError::from(e).with_operation("write_tree"))?;
+    let committed: Vec<(PathBuf, Option<IndexEntry>)> = plan
+        .iter()
+        .map(|action| {
+            let path = match action {
+                StageAction::Add(p) | StageAction::Remove(p) => p.clone(),
+            };
+            let entry = index.get_path(&path, 0);
+            (path, entry)
+        })
+        .collect();
+
+    // Back to the index as it is on disk, with the named paths set to what
+    // was just committed. Applied in memory before the commit, written after.
+    index
+        .read(true)
+        .map_err(|e| GitError::from(e).with_operation("read_index"))?;
+    for (path, entry) in &committed {
+        match entry {
+            Some(entry) => index
+                .add(entry)
+                .map_err(|e| GitError::from(e).with_operation("add_index_entry"))?,
+            None => {
+                if index.get_path(path, 0).is_some() {
+                    index
+                        .remove_path(path)
+                        .map_err(|e| GitError::from(e).with_operation("remove_path"))?;
+                }
+            }
+        }
+    }
+
+    let result = commit_tree_impl(&repo, tree_id, message, user_name, user_email, committer)?;
+
+    index
+        .write()
+        .map_err(|e| GitError::from(e).with_operation("write_index"))?;
+
+    info!(
+        "commit_only_files: success in {}ms",
+        start.elapsed().as_millis()
+    );
+    Ok(result)
+}
+
+/// Each rename `get_status_impl` would report, as (old path, new path).
+fn rename_partners(repo: &Repository) -> Result<Vec<(String, String)>, GitError> {
+    let mut opts = crate::repository_ops::status_options_with_renames();
+    let statuses = repo
+        .statuses(Some(&mut opts))
+        .map_err(|e| GitError::from(e).with_operation("get_status"))?;
+    let mut pairs = Vec::new();
+    for entry in statuses.iter() {
+        let flags = entry.status();
+        let deltas = [
+            (flags.contains(Status::INDEX_RENAMED), entry.head_to_index()),
+            (flags.contains(Status::WT_RENAMED), entry.index_to_workdir()),
+        ];
+        for (renamed, delta) in deltas {
+            if renamed
+                && let Some(delta) = delta
+                && let (Some(old), Some(new)) = (delta.old_file().path(), delta.new_file().path())
+            {
+                pairs.push((
+                    normalize_git_path(&old.to_string_lossy()),
+                    normalize_git_path(&new.to_string_lossy()),
+                ));
+            }
+        }
+    }
+    Ok(pairs)
+}
+
 fn commit_impl(
     repo: &Repository,
     message: &str,
@@ -321,6 +519,19 @@ fn commit_impl(
         .write_tree()
         .map_err(|e| GitError::from(e).with_operation("write_tree"))?;
 
+    commit_tree_impl(repo, tree_id, message, user_name, user_email, committer)
+}
+
+/// Commit `tree_id` on top of HEAD, or as the root commit on an unborn
+/// branch. `NothingToCommit` when the tree is HEAD's tree.
+fn commit_tree_impl(
+    repo: &Repository,
+    tree_id: git2::Oid,
+    message: &str,
+    user_name: &str,
+    user_email: &str,
+    committer: Option<(&str, &str)>,
+) -> Result<String, GitError> {
     // Check if there are actually changes to commit
     if let Ok(head) = repo.head()
         && let Ok(head_commit) = head.peel_to_commit()
@@ -517,7 +728,8 @@ pub fn commit_staged_changes_impl(
 ///
 /// # Safety Checks
 /// 1. Verifies repository is not bare (needs working tree)
-/// 2. Returns success if file is not staged (idempotent)
+/// 2. Returns success if file is not staged (idempotent): in neither the index
+///    nor HEAD, or already matching HEAD
 /// 3. Requires HEAD to exist (fails in empty repository)
 ///
 /// # Arguments
@@ -526,9 +738,13 @@ pub fn commit_staged_changes_impl(
 /// * `force` - Reserved for future use (unstaging is inherently safe)
 ///
 /// # Behavior
-/// - If file exists in HEAD: resets index entry to HEAD version
+/// - If file exists in HEAD: resets index entry to HEAD version, restoring it
+///   if a staged deletion or rename removed it from the index
 /// - If file not in HEAD (newly added): removes from index entirely
 /// - Working tree is never modified
+///
+/// Undoing a staged rename is therefore: move the file back on disk, then
+/// unstage both the old path and the new one.
 ///
 /// # Returns
 /// * `Ok(true)` - File successfully unstaged or was not staged
@@ -563,9 +779,16 @@ pub fn unstage_file_impl(repo_path: &str, file_path: &str) -> Result<bool, GitEr
         .index()
         .map_err(|e| GitError::from(e).with_operation("unstage_file"))?;
 
-    // Check if file is actually staged
-    if index.get_path(&relative_path, 0).is_none() {
-        // File not staged - nothing to do, return success
+    // A path absent from the index is not necessarily unstaged: a staged
+    // deletion (or the old side of a staged rename) is exactly a path HEAD has
+    // and the index lacks. So absence means "nothing to do" only when HEAD
+    // lacks the path too, or there is no HEAD to restore it from.
+    let in_index = index.get_path(&relative_path, 0).is_some();
+    let in_head = repo
+        .head()
+        .and_then(|h| h.peel_to_tree())
+        .is_ok_and(|tree| tree.get_path(&relative_path).is_ok());
+    if !in_index && !in_head {
         info!("unstage_file: file not staged, nothing to do");
         return Ok(true);
     }

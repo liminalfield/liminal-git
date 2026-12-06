@@ -39,8 +39,33 @@ export declare class GitService {
    * `NOTHING_TO_COMMIT` is evaluated over the resulting tree, making it a
    * whole-set check rather than a per-path one. An empty list is
    * `INVALID_ARGUMENT`, and so is a list longer than 1000 paths.
+   *
+   * The commit is the whole index after staging, so anything staged
+   * earlier (a `stageRename`, a `stageDeletion`, a `stageFile`) goes into
+   * it too, named or not. To commit the listed paths and nothing else, use
+   * `commitOnlyFiles`.
    */
   commitFiles(repoPath: string, filePaths: Array<string>, message: string, userName: string, userEmail: string, options?: CommitOptions | undefined | null): Promise<string>
+  /**
+   * Commit HEAD plus exactly the listed paths, as `git commit --only`.
+   *
+   * Everything else that is staged stays staged and out of the commit.
+   * Each listed path is taken from its state on disk, by the same rule as
+   * `commitFiles`: on disk is its content, gone from disk but known to the
+   * index or HEAD is a deletion, and unknown to all three is
+   * `FILE_NOT_FOUND`.
+   *
+   * A path that is either side of a rename `getStatus` reports, staged or
+   * not, brings the other side with it, so a rename commits as a unit and
+   * is never split into an orphaned deletion or addition.
+   *
+   * All or nothing: a failure on any path, `NOTHING_TO_COMMIT` included,
+   * leaves the index and HEAD as they were. Afterwards the listed paths
+   * (and their rename partners) match the new commit in the index.
+   * `NOTHING_TO_COMMIT` is judged on the resulting tree. An empty list is
+   * `INVALID_ARGUMENT`, and so is a list longer than 1000 paths.
+   */
+  commitOnlyFiles(repoPath: string, filePaths: Array<string>, message: string, userName: string, userEmail: string, options?: CommitOptions | undefined | null): Promise<string>
   stageFile(repoPath: string, filePath: string): Promise<boolean>
   /**
    * Unstage a file from the index (reset to HEAD state)

@@ -124,6 +124,7 @@ path in the list:
 |---|---|---|
 | yes | either | its current content is staged |
 | no | yes | staged as a deletion |
+| no | deletion already staged (in HEAD, not in the index) | nothing to stage; it is committed as a deletion |
 | no | no | `FILE_NOT_FOUND` |
 
 So deleting one file and editing another is one commit, listing both paths.
@@ -139,8 +140,27 @@ whole-set check rather than a per-path one. An empty list is
 `INVALID_ARGUMENT`, and so is a list longer than **1000 paths**.
 
 Neither operation takes options for amending or signing, and neither accepts a
-glob or a "commit everything dirty" mode. The argument stays an explicit list
-so that the caller states exactly what the commit contains.
+glob or a "commit everything dirty" mode.
+
+### Committing only the listed paths
+
+`commitFiles` stages the listed paths and then commits **the whole index**, so
+anything staged earlier, by `stageRename`, `stageDeletion` or `stageFile`, goes
+into the commit too, listed or not. `commitOnlyFiles` takes the same arguments
+and commits HEAD plus exactly the listed paths, like `git commit --only`:
+
+```js
+await git.stageRename(repo, 'drafts/old.md', 'drafts/new.md'); // pending
+await git.commitOnlyFiles(repo, ['notes/index.md'], 'Update the index', name, email);
+// The commit holds notes/index.md alone; the rename is still staged.
+```
+
+Each listed path follows the table above. Everything else that is staged stays
+staged and out of the commit, and afterwards the listed paths match the new
+commit in the index. A path that is either side of a rename `getStatus`
+reports, staged or not, brings the other side with it, so a rename commits as
+a unit rather than as an orphaned deletion or addition. The same all-or-nothing
+guarantee, de-duplication, `NOTHING_TO_COMMIT` rule and limits apply.
 
 ## Who decided it, and who performed it
 
@@ -169,8 +189,8 @@ lone half is `INVALID_ARGUMENT` rather than being quietly completed. The
 refusal happens before anything is staged.
 
 Every operation that writes a commit takes it: `commitFile`, `commitFiles`,
-`commitStagedChanges`, `commitAmend`, `moveFile`, `moveDirectory`, `merge` and
-`commitMerge`. That is deliberately the whole class rather than the operations
+`commitOnlyFiles`, `commitStagedChanges`, `commitAmend`, `moveFile`,
+`moveDirectory`, `merge` and `commitMerge`. That is deliberately the whole class rather than the operations
 someone asked for — an operation that writes a commit and cannot record who
 performed it is a side door back to collapsed identity.
 

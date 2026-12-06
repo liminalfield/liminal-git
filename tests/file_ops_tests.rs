@@ -1237,4 +1237,301 @@ mod file_ops_tests {
             "every caller that predates the option must be unaffected"
         );
     }
+
+    /// Undoing a staged rename: move the file back, unstage both paths.
+    /// The old path is absent from the index but present in HEAD, so
+    /// unstaging it must restore its entry; the new path is absent from HEAD,
+    /// so unstaging it must drop its entry and leave the file on disk alone.
+    #[test]
+    fn test_unstage_both_paths_undoes_a_staged_rename() {
+        let test_repo = TestRepo::new().unwrap();
+        test_repo
+            .add_and_commit("old.md", "the page\n", "add page")
+            .unwrap();
+        fs::rename(test_repo.path.join("old.md"), test_repo.path.join("new.md")).unwrap();
+        stage_rename_impl(test_repo.path_str(), "old.md", "new.md").unwrap();
+
+        // Unstaging the new path keeps the file on disk.
+        unstage_file_impl(test_repo.path_str(), "new.md").unwrap();
+        assert!(test_repo.path.join("new.md").exists());
+
+        fs::rename(test_repo.path.join("new.md"), test_repo.path.join("old.md")).unwrap();
+        unstage_file_impl(test_repo.path_str(), "old.md").unwrap();
+
+        let status = get_status_impl(test_repo.path_str()).unwrap();
+        assert!(
+            status.is_clean,
+            "undo must leave a clean tree: {:?}",
+            status
+        );
+    }
+
+    /// A staged deletion is a staged change: unstaging it restores the index
+    /// entry from HEAD, and the working tree is untouched.
+    #[test]
+    fn test_unstage_file_restores_a_staged_deletion() {
+        let test_repo = TestRepo::new().unwrap();
+        test_repo
+            .add_and_commit("doomed.md", "content\n", "add")
+            .unwrap();
+        stage_deletion_impl(test_repo.path_str(), "doomed.md").unwrap();
+
+        unstage_file_impl(test_repo.path_str(), "doomed.md").unwrap();
+
+        let index = test_repo.repo.index().unwrap();
+        assert!(
+            index
+                .get_path(std::path::Path::new("doomed.md"), 0)
+                .is_some(),
+            "the index entry must be back"
+        );
+        let status = get_status_impl(test_repo.path_str()).unwrap();
+        assert!(status.staged_files.is_empty(), "{:?}", status.staged_files);
+    }
+
+    /// A rename staged earlier is committed later by naming both paths. The
+    /// old path is by then gone from disk and from the index, but HEAD has
+    /// it: it is a deletion already staged, not a missing file.
+    #[test]
+    fn test_commit_files_commits_a_rename_staged_earlier() {
+        let test_repo = TestRepo::new().unwrap();
+        test_repo
+            .add_and_commit("old.md", "the page\n", "add page")
+            .unwrap();
+        fs::rename(test_repo.path.join("old.md"), test_repo.path.join("new.md")).unwrap();
+        stage_rename_impl(test_repo.path_str(), "old.md", "new.md").unwrap();
+
+        commit_files_impl(
+            test_repo.path_str(),
+            &["old.md".to_string(), "new.md".to_string()],
+            "rename page",
+            "Test User",
+            "test@example.com",
+            None,
+        )
+        .expect("a staged rename commits by naming both paths");
+
+        assert!(get_status_impl(test_repo.path_str()).unwrap().is_clean);
+        let head = test_repo.repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(head.get_path(std::path::Path::new("old.md")).is_err());
+        assert!(head.get_path(std::path::Path::new("new.md")).is_ok());
+    }
+
+    /// A path that is on disk, in the index and in HEAD nowhere is still
+    /// FILE_NOT_FOUND, staged deletion or not.
+    #[test]
+    fn test_commit_files_still_refuses_a_path_that_never_existed() {
+        let test_repo = TestRepo::new().unwrap();
+        test_repo
+            .add_and_commit("page.md", "the page\n", "add page")
+            .unwrap();
+
+        let result = commit_files_impl(
+            test_repo.path_str(),
+            &["never.md".to_string()],
+            "commit",
+            "Test User",
+            "test@example.com",
+            None,
+        );
+
+        assert!(
+            matches!(result, Err(GitError::FileNotFound { .. })),
+            "expected FileNotFound, got {result:?}"
+        );
+    }
+
+    // ---- commitOnlyFiles: HEAD plus exactly the named paths ----
+
+    fn only(repo: &TestRepo, paths: &[&str]) -> Result<String, GitError> {
+        let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+        commit_only_files_impl(
+            repo.path_str(),
+            &paths,
+            "commit only",
+            "Test User",
+            "test@example.com",
+            None,
+        )
+    }
+
+    fn head_blob(repo: &TestRepo, path: &str) -> Option<String> {
+        let tree = repo.repo.head().ok()?.peel_to_tree().ok()?;
+        let entry = tree.get_path(std::path::Path::new(path)).ok()?;
+        let blob = repo.repo.find_blob(entry.id()).ok()?;
+        Some(String::from_utf8_lossy(blob.content()).into_owned())
+    }
+
+    fn staged_paths(repo: &TestRepo) -> Vec<String> {
+        let mut v = get_staged_files_impl(repo.path_str()).unwrap();
+        v.sort();
+        v
+    }
+
+    /// Twenty distinct lines, so a rename of it is detected.
+    fn long_page(tag: &str) -> String {
+        (0..20)
+            .map(|i| format!("{} line {} of a page long enough to compare\n", tag, i))
+            .collect()
+    }
+
+    #[test]
+    fn test_commit_only_files_leaves_other_staged_changes_staged() {
+        let repo = TestRepo::new().unwrap();
+        repo.add_and_commit("a.md", "a1\n", "base").unwrap();
+        repo.add_and_commit("b.md", "b1\n", "base b").unwrap();
+        repo.add_file("a.md", "a2\n").unwrap();
+        repo.add_file("b.md", "b2\n").unwrap();
+        repo.stage_file("b.md").unwrap();
+
+        only(&repo, &["a.md"]).unwrap();
+
+        assert_eq!(head_blob(&repo, "a.md").as_deref(), Some("a2\n"));
+        assert_eq!(head_blob(&repo, "b.md").as_deref(), Some("b1\n"));
+        assert_eq!(staged_paths(&repo), vec!["b.md"], "b.md must stay staged");
+    }
+
+    #[test]
+    fn test_commit_only_files_commits_disk_state_over_staged_state() {
+        let repo = TestRepo::new().unwrap();
+        repo.add_and_commit("a.md", "v1\n", "base").unwrap();
+        repo.add_file("a.md", "v2\n").unwrap();
+        repo.stage_file("a.md").unwrap();
+        repo.add_file("a.md", "v3\n").unwrap();
+
+        only(&repo, &["a.md"]).unwrap();
+
+        assert_eq!(head_blob(&repo, "a.md").as_deref(), Some("v3\n"));
+        assert!(get_status_impl(repo.path_str()).unwrap().is_clean);
+    }
+
+    #[test]
+    fn test_commit_only_files_commits_a_staged_rename_as_a_unit() {
+        for named in ["new.md", "old.md"] {
+            let repo = TestRepo::new().unwrap();
+            repo.add_and_commit("old.md", &long_page("p"), "base")
+                .unwrap();
+            repo.add_and_commit("other.md", "o1\n", "other").unwrap();
+            fs::rename(repo.path.join("old.md"), repo.path.join("new.md")).unwrap();
+            stage_rename_impl(repo.path_str(), "old.md", "new.md").unwrap();
+            repo.add_file("other.md", "o2\n").unwrap();
+            repo.stage_file("other.md").unwrap();
+
+            only(&repo, &[named]).unwrap();
+
+            assert_eq!(head_blob(&repo, "old.md"), None, "naming {named}");
+            assert_eq!(
+                head_blob(&repo, "new.md"),
+                Some(long_page("p")),
+                "naming {named}"
+            );
+            let status = get_status_impl(repo.path_str()).unwrap();
+            assert!(
+                status.renamed_files.is_empty(),
+                "naming {named}: {status:?}"
+            );
+            assert_eq!(staged_paths(&repo), vec!["other.md"], "naming {named}");
+        }
+    }
+
+    #[test]
+    fn test_commit_only_files_commits_an_unstaged_move_as_a_unit() {
+        let repo = TestRepo::new().unwrap();
+        repo.add_and_commit("old.md", &long_page("p"), "base")
+            .unwrap();
+        fs::rename(repo.path.join("old.md"), repo.path.join("new.md")).unwrap();
+
+        only(&repo, &["new.md"]).unwrap();
+
+        assert_eq!(head_blob(&repo, "old.md"), None);
+        assert!(head_blob(&repo, "new.md").is_some());
+        assert!(get_status_impl(repo.path_str()).unwrap().is_clean);
+    }
+
+    #[test]
+    fn test_commit_only_files_leaves_another_staged_rename_staged() {
+        let repo = TestRepo::new().unwrap();
+        repo.add_and_commit("old.md", &long_page("p"), "base")
+            .unwrap();
+        repo.add_and_commit("edit.md", "e1\n", "edit").unwrap();
+        fs::rename(repo.path.join("old.md"), repo.path.join("new.md")).unwrap();
+        stage_rename_impl(repo.path_str(), "old.md", "new.md").unwrap();
+        repo.add_file("edit.md", "e2\n").unwrap();
+
+        only(&repo, &["edit.md"]).unwrap();
+
+        assert!(
+            head_blob(&repo, "old.md").is_some(),
+            "rename must not be committed"
+        );
+        assert_eq!(head_blob(&repo, "new.md"), None);
+        let status = get_status_impl(repo.path_str()).unwrap();
+        assert_eq!(status.renamed_files.len(), 1, "{status:?}");
+        assert!(status.renamed_files[0].staged);
+    }
+
+    #[test]
+    fn test_commit_only_files_commits_deletions() {
+        let repo = TestRepo::new().unwrap();
+        repo.add_and_commit("staged.md", "s\n", "base").unwrap();
+        repo.add_and_commit("unstaged.md", "u\n", "base2").unwrap();
+        fs::remove_file(repo.path.join("staged.md")).unwrap();
+        stage_deletion_impl(repo.path_str(), "staged.md").unwrap();
+        fs::remove_file(repo.path.join("unstaged.md")).unwrap();
+
+        only(&repo, &["staged.md", "unstaged.md"]).unwrap();
+
+        assert_eq!(head_blob(&repo, "staged.md"), None);
+        assert_eq!(head_blob(&repo, "unstaged.md"), None);
+        assert!(get_status_impl(repo.path_str()).unwrap().is_clean);
+    }
+
+    #[test]
+    fn test_commit_only_files_nothing_to_commit_changes_nothing() {
+        let repo = TestRepo::new().unwrap();
+        repo.add_and_commit("a.md", "a\n", "base").unwrap();
+        repo.add_file("b.md", "b\n").unwrap();
+        repo.stage_file("b.md").unwrap();
+        let head_before = repo.repo.head().unwrap().target().unwrap();
+
+        let result = only(&repo, &["a.md"]);
+
+        assert!(
+            matches!(result, Err(GitError::NothingToCommit)),
+            "got {result:?}"
+        );
+        assert_eq!(repo.repo.head().unwrap().target().unwrap(), head_before);
+        assert_eq!(staged_paths(&repo), vec!["b.md"]);
+    }
+
+    #[test]
+    fn test_commit_only_files_is_all_or_nothing() {
+        let repo = TestRepo::new().unwrap();
+        repo.add_and_commit("a.md", "a1\n", "base").unwrap();
+        repo.add_file("a.md", "a2\n").unwrap();
+        let head_before = repo.repo.head().unwrap().target().unwrap();
+
+        let result = only(&repo, &["a.md", "missing.md"]);
+
+        assert!(
+            matches!(result, Err(GitError::FileNotFound { .. })),
+            "got {result:?}"
+        );
+        assert_eq!(repo.repo.head().unwrap().target().unwrap(), head_before);
+        assert!(staged_paths(&repo).is_empty());
+    }
+
+    #[test]
+    fn test_commit_only_files_in_an_empty_repository() {
+        let repo = TestRepo::new().unwrap();
+        repo.add_file("first.md", "1\n").unwrap();
+        repo.add_file("second.md", "2\n").unwrap();
+        repo.stage_file("second.md").unwrap();
+
+        only(&repo, &["first.md"]).unwrap();
+
+        assert_eq!(head_blob(&repo, "first.md").as_deref(), Some("1\n"));
+        assert_eq!(head_blob(&repo, "second.md"), None);
+        assert_eq!(staged_paths(&repo), vec!["second.md"]);
+    }
 }
